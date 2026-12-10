@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, open, readFile, realpath, rmdir } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import path from "node:path";
@@ -72,7 +72,7 @@ async function connect(env) {
   const client = new AppServerClient(proc);
   let localStateBlocked = false;
   proc.stderr.setEncoding("utf8");
-  proc.stderr.on("data", (s) => { if (/failed to initialize (sqlite )?state runtime/i.test(s)) localStateBlocked = true; });
+  proc.stderr.on("data", (s) => { if (/failed to initialize (sqlite )?state runtime|read.only file system|EROFS/i.test(s)) localStateBlocked = true; });
   try {
     await client.request("initialize", { clientInfo: { name: "modeltrace_check", version: "0.1.0" }, capabilities: { experimentalApi: true } });
     client.write({ method: "initialized" });
@@ -80,7 +80,7 @@ async function connect(env) {
   } catch {
     await client.close();
     throw new Error(localStateBlocked
-      ? "Codex app-server 无法访问本地状态目录；请在 Codex 正常审批下重新执行，或在具有该用户 Codex 状态目录权限的终端中运行。"
+      ? "Codex app-server 无法访问本地状态目录；请在正常终端试用 --cli，或使用 prompts / score 离线评分。"
       : "无法连接本机 Codex app-server；请核对 Codex 可执行文件和版本。");
   }
 }
@@ -181,12 +181,118 @@ export function summarize(samples, settings, bank) {
   return output.join("\n");
 }
 
+function probePrompts() {
+  return generateChallenges(3).map((c) => ({
+    ...c, prompt: c.prompt + "\n仅直接输出整数序列，不要调用工具、运行代码或让其他模型代答。",
+  }));
+}
+
+function parseArgs(args) {
+  const rest = [...args];
+  const command = rest[0] && !rest[0].startsWith("--") ? rest.shift() : "check";
+  const usage = "用法：node check.mjs [check|doctor] [--cli --model 型号 --effort 档位 --provider 渠道]；或 prompts / score --model 型号 --effort 档位 --provider 渠道 --samples 文件";
+  if (!["check", "doctor", "prompts", "score"].includes(command)) throw new Error(usage);
+  const options = {};
+  while (rest.length) {
+    const arg = rest.shift();
+    if (arg === "--cli" && options.cli === undefined) { options.cli = true; continue; }
+    if (!["--model", "--effort", "--provider", "--samples"].includes(arg)) throw new Error(usage);
+    const name = arg.slice(2);
+    const value = rest.shift();
+    if (name in options || !value || value.startsWith("--") || (name !== "samples" && !clean(value))) throw new Error(usage);
+    options[name] = value;
+  }
+  if (command === "prompts" && Object.keys(options).length) throw new Error(usage);
+  if (command === "score" || options.cli) {
+    if (!options.model || !options.effort || !options.provider) throw new Error("请明确提供 --model、--effort 和 --provider；CLI 模式不会猜测当前聊天配置。");
+    if (command === "score" ? (!options.samples || options.cli) : options.samples) throw new Error(usage);
+  } else if (Object.keys(options).length) throw new Error(usage);
+  return { command, ...options };
+}
+
+function cliProcess(bin, args, env, cwd, timeout) {
+  return new Promise((resolve) => execFile(bin, args, {
+    cwd, env, shell: false, windowsHide: true, encoding: "utf8", timeout, maxBuffer: 2 * 1024 * 1024,
+  }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
+}
+
+export function cliSample({ error, stdout, stderr }, expected_count) {
+  const bad = (reason, usage) => ({ text: "", expected_count, reason, usage });
+  let text = "", usage, complete = false, reason;
+  for (const line of stdout.split("\n")) {
+    if (!line.trim()) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { return bad("CLI 输出不是有效的 JSONL"); }
+    if (event?.type === "turn.completed") {
+      complete = true;
+      usage = { inputTokens: event.usage?.input_tokens, outputTokens: event.usage?.output_tokens };
+    } else if (event?.type === "turn.failed") {
+      reason = "CLI 探针未正常完成";
+    } else if (["item.started", "item.completed"].includes(event?.type)) {
+      const item = event.item;
+      if (!["agent_message", "reasoning"].includes(item?.type)) reason = "CLI 探针包含工具活动或错误";
+      if (event.type === "item.completed" && item?.type === "agent_message" && typeof item.text === "string") text = item.text;
+    }
+  }
+  if (error && /read.only file system|EROFS|failed to initialize (sqlite )?state runtime/i.test(stderr)) {
+    return bad("CLI 无法初始化本地状态；请用正常终端或离线评分", usage);
+  }
+  if (error?.killed) return bad("等待 CLI 回答超时或输出超限", usage);
+  if (error || reason || !complete || !text) return bad(reason || "未收到完整的 CLI 回答", usage);
+  return { text, expected_count, usage, reason: null };
+}
+
+async function runCli(command, settings, bank, env) {
+  const bin = await codexExecutable(env);
+  const help = await cliProcess(bin, ["exec", "--help"], env, process.cwd(), 15_000);
+  if (help.error || !["--ephemeral", "--json", "--skip-git-repo-check"].every((flag) => help.stdout.includes(flag))) {
+    throw new Error("本机 Codex 不支持所需的 exec 选项，未发送探针；可使用 prompts / score 离线评分。");
+  }
+  try {
+    const home = env.CODEX_HOME || path.join(homedir(), ".codex");
+    await rmdir(await mkdtemp(path.join(home, ".modeltrace-write-check-")));
+  } catch {
+    throw new Error("当前进程不能写入 CODEX_HOME，未发送探针。请在有正常写权限的终端运行，或使用 prompts / score 离线评分。");
+  }
+  if (command === "doctor") {
+    return `ModelTrace CLI 自检通过：支持 codex exec 所需选项；CODEX_HOME 可写；指定配置 ${settings.model} / ${settings.provider} / ${settings.effort}。未检查登录状态，未发送模型请求。指纹库：${bank.models.length} 个模型。`;
+  }
+  const scratch = await mkdtemp(path.join(tmpdir(), "modeltrace-cli-"));
+  try {
+    const args = ["exec", "--ephemeral", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
+      "--model", settings.model, "-c", `model_provider="${settings.provider}"`, "-c", `model_reasoning_effort="${settings.effort}"`,
+      "-c", 'approval_policy="never"', "-c", "features.hooks=false", "-c", "features.shell_tool=false",
+      "-c", "notify=[]", "-c", 'web_search="disabled"'];
+    const samples = await Promise.all(probePrompts().map(async (c) => cliSample(
+      await cliProcess(bin, [...args, "--", c.prompt], env, scratch, TIMEOUT_MS), c.expected_count)));
+    return summarize(samples, settings, bank);
+  } finally { await rmdir(scratch).catch(() => {}); }
+}
+
 async function main(args, env = process.env) {
-  const command = args[0] || "check";
-  if (args.length > 1 || !["check", "doctor"].includes(command)) throw new Error("用法：node check.mjs [doctor]");
+  const options = parseArgs(args);
+  const { command } = options;
+  if (command === "prompts") {
+    return JSON.stringify(probePrompts().map(({ expected_count, prompt }) => ({ expected_count, prompt, text: "" })), null, 2);
+  }
+  const bank = await loadBank();
+  if (options.cli || command === "score") {
+    const settings = { model: options.model, effort: options.effort, provider: options.provider };
+    if (!bank.models.some((m) => m.id === settings.model)) {
+      return `**ModelTrace：型号不在指纹库中**\n\n所选型号：${settings.model}。没有发送探针。`;
+    }
+    if (options.cli) return runCli(command, settings, bank, env);
+    const data = await readFile(options.samples);
+    const encoding = data[0] === 0xff && data[1] === 0xfe ? "utf16le" : "utf8";
+    const samples = JSON.parse(data.toString(encoding).replace(/^\uFEFF/, ""));
+    if (!Array.isArray(samples) || samples.length !== 3 || samples.some(
+      (s) => typeof s?.text !== "string" || !Number.isInteger(s.expected_count) || s.expected_count < 80 || s.expected_count > 1000)) {
+      throw new Error("样本文件需要 prompts 生成的三个条目；请将完整回答填入每条 text，保留 expected_count。");
+    }
+    return summarize(samples.map(({ expected_count, text }) => ({ expected_count, text })), settings, bank);
+  }
   const id = env.CODEX_THREAD_ID || env.CODEX_SESSION_ID;
   if (!idPattern.test(id || "")) throw new Error("无法定位当前 Codex 聊天，请在待测聊天内调用。");
-  const bank = await loadBank();
   const client = await connect(env);
   let scratch;
   try {
@@ -199,10 +305,8 @@ async function main(args, env = process.env) {
     if (command === "doctor") {
       return `ModelTrace 自检通过：${settings.model} / ${settings.provider} / ${settings.effort ?? "默认"}；已确认临时聊天配置，无模型请求。指纹库：${bank.models.length} 个模型。`;
     }
-    const challenges = generateChallenges(3).map((c) => ({
-      ...c, prompt: c.prompt + "\n仅直接输出整数序列，不要调用工具、运行代码或让其他模型代答。",
-    }));
-    const samples = await Promise.all(ids.map((tempId, i) => runSample(client, tempId, challenges[i])));
+    const probe = probePrompts();
+    const samples = await Promise.all(ids.map((tempId, i) => runSample(client, tempId, probe[i])));
     return summarize(samples, settings, bank);
   } finally {
     await client.close();
