@@ -44,6 +44,8 @@ node scripts/check.mjs --cli --model gpt-6.2-sol --effort xhigh --provider opena
 
 这个模式直接使用 `codex exec --ephemeral`，不启动独立的 `codex app-server` 子命令。它仍需要可写的 `CODEX_HOME`，且自检不会验证登录状态或真实模型响应。如果只有 Codex 内部工具的沙盒限制了写入，可改在设备的正常终端运行。找不到可执行文件时，可将 `MODELTRACE_CODEX_PATH` 设为已核实的本机 Codex 可执行文件。
 
+如果旧版脚本的 CLI 自检通过，但三组探针都在约四分钟后超时，请更新 Skill。修复后的脚本会在启动每个 CLI 子进程后关闭它的标准输入，让 Codex 开始处理通过命令行传入的题目。
+
 ### 状态目录只读：手动采样，离线评分
 
 1. 用 `node scripts/check.mjs prompts > probes.json` 生成三道题。

@@ -211,9 +211,13 @@ function parseArgs(args) {
 }
 
 function cliProcess(bin, args, env, cwd, timeout) {
-  return new Promise((resolve) => execFile(bin, args, {
-    cwd, env, shell: false, windowsHide: true, encoding: "utf8", timeout, maxBuffer: 2 * 1024 * 1024,
-  }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
+  return new Promise((resolve) => {
+    const child = execFile(bin, args, {
+      cwd, env, shell: false, windowsHide: true, encoding: "utf8", timeout, maxBuffer: 2 * 1024 * 1024,
+    }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+    // 即使探针从命令行传入，Codex 也会读取管道里的标准输入，直到 EOF。
+    child.stdin.end();
+  });
 }
 
 export function cliSample({ error, stdout, stderr }, expected_count) {
